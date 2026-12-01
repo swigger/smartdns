@@ -1,4 +1,5 @@
 target/
 build/
+/dist/
 /config.toml
 /geosite.dat
