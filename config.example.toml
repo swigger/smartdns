@@ -1,0 +1,165 @@
+# SmartDNS Configuration Example
+# Relative paths in this file are resolved relative to the directory containing this config file.
+
+[server]
+# Listen addresses (UDP and TCP are both enabled by default).
+# Note: On macOS, binding 127.0.35.53 requires adding the loopback alias first:
+#   sudo ifconfig lo0 alias 127.0.35.53 up
+listen = ["127.0.35.53:53"]
+
+# Enabled inbound protocols: ["udp", "tcp"]
+protocols = ["udp", "tcp"]
+
+# Client CIDR allowlist. Leave empty [] to allow all clients.
+# Strongly recommended when listening on 0.0.0.0 or LAN interfaces to prevent open-resolver abuse.
+allow_clients = [
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+]
+
+# Global QTYPEs blocked with NODATA before rule evaluation.
+# Example: set to ["AAAA"] to disable IPv6 resolution globally even on IPv6-capable networks.
+# For finer per-domain/ordered control, leave this empty and use `qtype,AAAA,NODATA` in `rules`.
+block_qtypes = []
+
+# Worker threads (0 = auto; set to 1 or 2 on routers to minimize memory footprint).
+workers = 2
+
+# Maximum concurrent in-flight DNS queries.
+max_inflight = 512
+
+# TTL (seconds) for static IP rules such as `name,localhost,[127.0.0.1]`.
+static_ttl = 300
+
+# Maximum EDNS0 UDP payload size (bytes). 1232 follows DNS Flag Day 2020 to avoid fragmentation.
+edns_udp_size = 1232
+
+# Protect against DNS rebinding attacks by refusing upstream responses containing private/loopback IPs.
+# Static rules (e.g. [192.168.2.2]) are never affected.
+rebind_protection = false
+
+[log]
+# Log level: trace | debug | info | warn | error
+level = "info"
+
+# Log every DNS query (keep false on routers to avoid excessive flash writes).
+query_log = false
+
+# Log file path. Empty string logs to stderr.
+# Recommended to set a file path when running as a Windows NT Service.
+file = ""
+
+# Log rotation limits when `file` is set.
+max_size_mb = 10
+max_backups = 3
+
+[cache]
+enabled = true
+max_entries = 4096      # Strictly bounded LRU to prevent OOM on routers
+min_ttl = 60            # Clamp upstream TTL lower bound (seconds)
+max_ttl = 86400         # Clamp upstream TTL upper bound (seconds)
+negative_ttl = 60       # Max cache TTL for NXDOMAIN / NODATA (seconds)
+serve_stale = true      # Return expired entry immediately while refreshing in background
+stale_ttl = 3600        # Max age past expiration eligible for serve-stale (seconds)
+
+[geo]
+# Path to V2Ray-compatible geosite.dat (relative to this config file's directory).
+geosite = "geosite.dat"
+
+# Only load tags referenced in `rules` to keep router RAM usage minimal.
+lazy_load = true
+
+# Built-in `smartdns update-geo` download settings.
+update_url = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+sha256_url = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum"
+# Optional proxy used by `smartdns update-geo` (supports socks5:// and http://).
+# proxy = "socks5://127.0.0.1:1080"
+
+[bootstrap]
+# Pure-IP DNS servers used ONLY to resolve DoH/DoT upstream hostnames (prevents self-recursion deadlock).
+servers = ["223.5.5.5:53", "119.29.29.29:53"]
+timeout_ms = 3000
+
+# ==============================================================================
+# Upstream Groups
+# ==============================================================================
+# Supported server URLs:
+#   udp://ip:port           (or bare "ip" / "ip:port", defaults to udp://...:53)
+#   tcp://ip:port           (defaults to port 53)
+#   tls://host[:port]       (DNS-over-TLS, RFC 7858, defaults to port 853)
+#   https://host[:port]/path (DNS-over-HTTPS, RFC 8484, defaults to port 443)
+#
+# You can also pin an IP for a DoH/DoT server using inline table syntax:
+#   { url = "https://dns.google/dns-query", ip = "8.8.8.8" }
+
+[upstreams.UPSTREAM1]
+# Strategy: fastest (concurrent race) | fallback (sequential) | round_robin
+strategy = "fastest"
+timeout_ms = 3000
+servers = [
+    "udp://223.5.5.5:53",
+    "tls://223.5.5.5:853",
+    "https://dns.alidns.com/dns-query",
+]
+
+# Default upstream: encrypted DNS to prevent leakage of non-CN / unknown domains.
+[upstreams.DEFAULT]
+strategy = "fastest"
+timeout_ms = 5000
+# Optional outbound proxy for encrypted upstreams (supports socks5:// and http://).
+# 这里要注意 smartdns是基础服务，如果smartdns依赖proxy, proxy又依赖smartdns, 就可能会死，请合理配置
+# 可以使用 check_dns.py 找出一批未被墙的 DoH/DoT 服务器
+# proxy = "socks5://127.0.0.1:1080"
+servers = [
+    "https://1.1.1.1/dns-query",
+    "https://dns.google/dns-query",
+    "tls://1.1.1.1:853",
+]
+
+# ==============================================================================
+# Routing Rules (evaluated strictly in order; first match wins)
+# ==============================================================================
+# Format: "<matcher>[:<qtypes>],<pattern>,<action>"
+#
+# Matchers (case-insensitive):
+#   name      (alias: full)    Exact domain match
+#   suffix    (alias: domain)  Domain & subdomain match on DNS label boundary
+#   wildcard                   Glob match (* matches any chars, ? matches 1 char)
+#   regex                      Regular expression, wrapped in /.../
+#   keyword                    Substring match
+#   geosite                    Match tag in geosite.dat (supports @attr, e.g. google@cn)
+#   qtype                      Match DNS query type (e.g. AAAA or AAAA|HTTPS)
+#   (empty)                    Match everything (catch-all)
+#
+# Optional :<qtypes> qualifier on any matcher restricts that rule to specific query types, e.g.:
+#   "suffix:AAAA,example.com,NODATA"
+#   "GeoSite:AAAA,geolocation-!cn,NODATA"
+#
+# Built-in Actions:
+#   [ip1,ip2,...]              Static A/AAAA answer (returns NODATA for unmatched address family)
+#   NXDOMAIN                   Domain does not exist (RCODE=3)
+#   NODATA                     No records of requested type (RCODE=0, empty answer)
+#   REFUSED                    Query refused (RCODE=5)
+#   <UPSTREAM_NAME>            Forward to named group under [upstreams.<UPSTREAM_NAME>]
+
+[routing]
+rules = [
+    "name,localhost,[127.0.0.1,::1]",
+    "name,testserver.com,[192.168.2.2,192.168.2.3]",
+    "suffix,google.com,[192.168.2.4]",
+    'regex,/.*magic\.app\.run/,NXDOMAIN',
+    "wildcard,*app.google.com,NODATA",
+
+    # Example: disable IPv6 (AAAA) resolution for all remaining domains while keeping localhost ::1 above:
+    # "qtype,AAAA,NODATA",
+
+    # Block ad domains via GeoSite:
+    # "GeoSite,category-ads-all,NXDOMAIN",
+
+    # Route domestic domains to UPSTREAM1; everything else falls through to encrypted DEFAULT:
+    "GeoSite,CN,UPSTREAM1",
+    ",,DEFAULT",
+]
