@@ -1,0 +1,317 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish, for example v0.1.0. Must match Cargo.toml. Created on this commit if it does not exist."
+        required: true
+        default: "v0.1.0"
+        type: string
+
+# Build jobs only need to read the repo. The publish job widens this to contents: write.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check tag against Cargo.toml
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag=$INPUT_TAG
+          else
+            tag=$GITHUB_REF_NAME
+          fi
+          case "$tag" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "tag must look like v0.1.0 (got: ${tag})"
+              exit 1
+              ;;
+          esac
+          cargo_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$tag" != "v${cargo_version}" ]; then
+            echo "Cargo.toml version is ${cargo_version}; refusing to publish ${tag}"
+            echo "Bump version in Cargo.toml, or dispatch tag v${cargo_version}."
+            exit 1
+          fi
+          echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.kind }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: linux
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            rust-targets: x86_64-unknown-linux-musl
+          - kind: openwrt
+            os: ubuntu-24.04
+            target: aarch64-unknown-linux-musl
+            rust-targets: aarch64-unknown-linux-musl
+          - kind: windows
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            rust-targets: x86_64-pc-windows-msvc
+          - kind: macos
+            os: macos-15
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust-targets }}
+
+      # Zig 0.17.1 + cargo-zigbuild 0.24.1. Keep these in sync with ci.yml.
+      - name: Install Zig 0.17.1
+        if: matrix.kind == 'linux' || matrix.kind == 'openwrt'
+        shell: bash
+        run: bash .github/scripts/install-zig.sh
+
+      - name: Install cargo-zigbuild
+        if: matrix.kind == 'linux' || matrix.kind == 'openwrt'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.kind }}-${{ matrix.target }}
+
+      - name: Build static musl binary
+        if: matrix.kind == 'linux' || matrix.kind == 'openwrt'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo zigbuild --release --locked --target "$TARGET"
+
+      - name: Check musl binary
+        if: matrix.kind == 'linux' || matrix.kind == 'openwrt'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/smartdns"
+          desc=$(file "$bin")
+          echo "$desc"
+          case "$desc" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *)
+              echo "expected a statically linked musl binary"
+              exit 1
+              ;;
+          esac
+          if [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
+            sudo apt-get update
+            sudo apt-get install -y qemu-user-static
+            out=$(qemu-aarch64-static "$bin" version)
+          else
+            out=$("$bin" version)
+          fi
+          echo "$out"
+          case "$out" in
+            *"smartdns ${VERSION}"*) ;;
+            *)
+              echo "unexpected version output"
+              exit 1
+              ;;
+          esac
+
+      - name: Build Windows binary
+        if: matrix.kind == 'windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Check Windows binary
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $bin = "target\x86_64-pc-windows-msvc\release\smartdns.exe"
+          $out = & $bin version
+          Write-Host $out
+          if ($out -notmatch [regex]::Escape("smartdns $env:VERSION")) {
+            throw "unexpected version output"
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -find "**\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe was not found" }
+          $deps = & $dumpbin /dependents $bin
+          $deps | Write-Host
+          if ($deps -match "vcruntime|msvcp140") {
+            throw "C runtime is dynamically linked; expected +crt-static"
+          }
+
+      - name: Build macOS universal binary
+        if: matrix.kind == 'macos'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create \
+            -output target/universal/smartdns \
+            target/aarch64-apple-darwin/release/smartdns \
+            target/x86_64-apple-darwin/release/smartdns
+          codesign --sign - --force target/universal/smartdns
+          codesign --verify --verbose=2 target/universal/smartdns
+          info=$(lipo -info target/universal/smartdns)
+          echo "$info"
+          case "$info" in
+            *x86_64*) ;;
+            *) echo "universal binary is missing the x86_64 slice"; exit 1 ;;
+          esac
+          case "$info" in
+            *arm64*) ;;
+            *) echo "universal binary is missing the arm64 slice"; exit 1 ;;
+          esac
+          otool -l target/universal/smartdns | awk '/LC_BUILD_VERSION/,/minos|sdk/' || true
+          out=$(./target/universal/smartdns version)
+          echo "$out"
+          case "$out" in
+            *"smartdns ${VERSION}"*) ;;
+            *) echo "unexpected version output"; exit 1 ;;
+          esac
+          if arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            arch -x86_64 ./target/universal/smartdns version
+          else
+            echo "Rosetta is not installed; the x86_64 slice was not executed"
+          fi
+
+      - name: Package archive
+        shell: bash
+        env:
+          KIND: ${{ matrix.kind }}
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$KIND" in
+            linux|openwrt)
+              bin="target/${TARGET}/release/smartdns"
+              ;;
+            windows)
+              bin="target/${TARGET}/release/smartdns.exe"
+              ;;
+            macos)
+              bin="target/universal/smartdns"
+              ;;
+            *)
+              echo "unknown kind: ${KIND}"
+              exit 1
+              ;;
+          esac
+          bash .github/scripts/package-release.sh "$KIND" "$VERSION" "$bin"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.kind }}
+          path: dist/smartdns-*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums and release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          find dist -type f | sort
+          cp config.example.toml dist/config.example.toml
+          linux="smartdns-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          openwrt="smartdns-${VERSION}-aarch64-unknown-linux-musl-openwrt.tar.gz"
+          windows="smartdns-${VERSION}-x86_64-pc-windows-msvc.zip"
+          macos="smartdns-${VERSION}-universal-apple-darwin.tar.gz"
+          for asset in "$linux" "$openwrt" "$windows" "$macos" config.example.toml; do
+            if [ ! -f "dist/${asset}" ]; then
+              echo "missing release asset: dist/${asset}"
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            sha256sum "$linux" "$openwrt" "$windows" "$macos" config.example.toml > SHA256SUMS
+            cat SHA256SUMS
+          )
+          sed "s/@VERSION@/${VERSION}/g" .github/release-notes.template.md > release-notes.md
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber dist/*
+            gh release edit "$TAG" --title "smartdns ${VERSION}" --notes-file release-notes.md
+          else
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "smartdns ${VERSION}" \
+              --notes-file release-notes.md \
+              dist/*
+          fi

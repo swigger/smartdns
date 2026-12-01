@@ -1,0 +1,207 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+  # Release-profile musl builds. Linux x86_64 is the desktop/server asset.
+  # OpenWrt arm64 is the router asset. Zig is pinned in .github/scripts/install-zig.sh.
+  # cargo-zigbuild 0.24.1 matches release.yml.
+  musl:
+    name: musl (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig 0.17.1
+        shell: bash
+        run: bash .github/scripts/install-zig.sh
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo zigbuild --release --locked --target "$TARGET"
+
+      - name: Require a static binary and a working version command
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/smartdns"
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          desc=$(file "$bin")
+          echo "$desc"
+          case "$desc" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *)
+              echo "expected a statically linked musl binary"
+              exit 1
+              ;;
+          esac
+          if [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
+            sudo apt-get update
+            sudo apt-get install -y qemu-user-static
+            out=$(qemu-aarch64-static "$bin" version)
+          else
+            out=$("$bin" version)
+          fi
+          echo "$out"
+          case "$out" in
+            *"smartdns ${version}"*) ;;
+            *)
+              echo "unexpected version output"
+              exit 1
+              ;;
+          esac
+
+  windows-release:
+    name: windows release (static CRT)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-crt-static
+
+      - name: Build release binary
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Version command
+        shell: bash
+        run: ./target/x86_64-pc-windows-msvc/release/smartdns.exe version
+
+      - name: Confirm the CRT is not dynamically linked
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -find "**\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe was not found" }
+          $out = & $dumpbin /dependents "target\x86_64-pc-windows-msvc\release\smartdns.exe"
+          $out | Write-Host
+          if ($out -match "vcruntime|msvcp140") {
+            throw "C runtime is dynamically linked; expected +crt-static"
+          }
+
+  macos-universal:
+    name: macos universal
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Build universal binary
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create \
+            -output target/universal/smartdns \
+            target/aarch64-apple-darwin/release/smartdns \
+            target/x86_64-apple-darwin/release/smartdns
+          codesign --sign - --force target/universal/smartdns
+          codesign --verify --verbose=2 target/universal/smartdns
+          info=$(lipo -info target/universal/smartdns)
+          echo "$info"
+          case "$info" in
+            *x86_64*) ;;
+            *) echo "universal binary is missing the x86_64 slice"; exit 1 ;;
+          esac
+          case "$info" in
+            *arm64*) ;;
+            *) echo "universal binary is missing the arm64 slice"; exit 1 ;;
+          esac
+          ./target/universal/smartdns version
+          if arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            arch -x86_64 ./target/universal/smartdns version
+          else
+            echo "Rosetta is not installed; the x86_64 slice was not executed"
+          fi
